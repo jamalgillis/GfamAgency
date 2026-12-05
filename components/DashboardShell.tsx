@@ -56,7 +56,7 @@ export function DashboardShell({ children }: DashboardShellProps) {
     displayName: orgBranding?.displayName ?? "Agency",
     shortName: orgBranding?.shortName ?? "AGENCY",
     logoMark: orgBranding?.logoMark ?? "A",
-    logoUrl: orgBranding?.logoUrl as string | undefined,
+    logoUrl: orgBranding?.uploadedLogoUrl ?? orgBranding?.logoUrl,
     primaryColor: orgBranding?.primaryColor ?? "#10B981",
     secondaryColor: orgBranding?.secondaryColor ?? "#3B82F6",
   }), [orgBranding]);

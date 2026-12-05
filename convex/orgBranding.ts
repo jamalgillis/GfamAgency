@@ -1,5 +1,7 @@
-import { mutation, query } from "./_generated/server";
-import { v } from "convex/values";
+import { internalMutation, mutation, query } from "./_generated/server";
+import { v, type Infer } from "convex/values";
+import type { MutationCtx } from "./_generated/server";
+import { brandingFields, type BrandingFields } from "./lib/brandingFields";
 import { withOrg } from "./lib/org";
 import {
   buildOrgSlugCandidate,
@@ -112,7 +114,7 @@ export const getCurrent = query({
     const orgId = identity?.org_id;
 
     if (typeof orgId !== "string" || orgId.length === 0) {
-      return defaultBranding("", "tenant");
+      return { ...defaultBranding("", "tenant"), uploadedLogoUrl: null };
     }
 
     const existing = await ctx.db
@@ -121,16 +123,21 @@ export const getCurrent = query({
       .first();
 
     if (existing) {
-      return existing;
+      return {
+        ...existing,
+        uploadedLogoUrl: existing.logoStorageId
+          ? await ctx.storage.getUrl(existing.logoStorageId)
+          : null,
+      };
     }
 
     const orgSlug = (identity as { org_slug?: string } | null)?.org_slug;
     const slug = normalizeOrgSlug(orgSlug ?? fallbackSlugFromOrgId(orgId));
 
-    return defaultBranding(
-      orgId,
-      slug.length > 0 ? slug : fallbackSlugFromOrgId(orgId),
-    );
+    return {
+      ...defaultBranding(orgId, slug.length > 0 ? slug : fallbackSlugFromOrgId(orgId)),
+      uploadedLogoUrl: null,
+    };
   },
 });
 
@@ -189,75 +196,99 @@ export const bootstrapCurrent = mutation({
  * Create or update white-label branding for the active organization.
  */
 export const upsertCurrent = mutation({
-  args: {
-    slug: v.string(),
-    displayName: v.string(),
-    shortName: v.optional(v.string()),
-    logoMark: v.optional(v.string()),
-    logoUrl: v.optional(v.string()),
-    primaryColor: v.optional(v.string()),
-    secondaryColor: v.optional(v.string()),
-    emailMode: v.optional(v.union(v.literal("platform"), v.literal("org_sender"))),
-    senderName: v.optional(v.string()),
-    senderEmail: v.optional(v.string()),
-    senderReplyTo: v.optional(v.string()),
-  },
-  handler: async (ctx, args) => withOrg(ctx, async (orgId) => {
-    const slug = normalizeOrgSlug(args.slug);
-    if (!slug) {
-      throw new Error("Slug is required");
-    }
-
-    const slugInUse = await ctx.db
-      .query("orgBranding")
-      .withIndex("by_slug", (q) => q.eq("slug", slug))
-      .first();
-
-    if (slugInUse && slugInUse.orgId !== orgId) {
-      throw new Error("Slug is already in use by another organization");
-    }
-
-    const now = Date.now();
-    const emailMode = normalizeEmailMode(args.emailMode);
-    const senderName = args.senderName?.trim() || undefined;
-    const senderEmail = normalizeEmail(args.senderEmail);
-    const senderReplyTo = normalizeEmail(args.senderReplyTo);
-
-    if (emailMode === "org_sender" && !senderEmail) {
-      throw new Error("Sender email is required when using your own sender.");
-    }
-
-    const existing = await ctx.db
-      .query("orgBranding")
-      .withIndex("by_org", (q) => q.eq("orgId", orgId))
-      .first();
-
-    const payload = {
-      orgId,
-      slug,
-      displayName: args.displayName.trim(),
-      shortName: args.shortName?.trim() || undefined,
-      logoMark: args.logoMark?.trim() || undefined,
-      logoUrl: args.logoUrl?.trim() || undefined,
-      primaryColor: args.primaryColor?.trim() || DEFAULT_PRIMARY_COLOR,
-      secondaryColor: args.secondaryColor?.trim() || DEFAULT_SECONDARY_COLOR,
-      emailMode,
-      senderName,
-      senderEmail,
-      senderReplyTo,
-      updatedAt: now,
-    };
-
-    if (!existing) {
-      const id = await ctx.db.insert("orgBranding", {
-        ...payload,
-        createdAt: now,
-      });
-
-      return await ctx.db.get(id);
-    }
-
-    await ctx.db.patch(existing._id, payload);
-    return await ctx.db.get(existing._id);
-  }),
+  args: { ...brandingFields, logoUrl: v.optional(v.string()) },
+  handler: (ctx, { logoUrl, ...branding }) =>
+    withOrg(ctx, (orgId) =>
+      saveBranding(ctx, orgId, branding, logoUrl?.trim() ? { url: logoUrl } : null),
+    ),
 });
+
+const logoChangeValidator = v.optional(v.union(
+  v.object({ storageId: v.id("_storage") }),
+  v.object({ url: v.string() }),
+  v.null(),
+));
+
+export const saveWithLogo = internalMutation({
+  args: {
+    orgId: v.string(),
+    branding: v.object(brandingFields),
+    logoChange: logoChangeValidator,
+  },
+  handler: (ctx, { orgId, branding, logoChange }) =>
+    saveBranding(ctx, orgId, branding, logoChange),
+});
+
+async function saveBranding(
+  ctx: MutationCtx,
+  orgId: string,
+  args: BrandingFields,
+  logoChange: Infer<typeof logoChangeValidator>,
+) {
+  const slug = normalizeOrgSlug(args.slug);
+  if (!slug) {
+    throw new Error("Slug is required");
+  }
+
+  const slugInUse = await ctx.db
+    .query("orgBranding")
+    .withIndex("by_slug", (q) => q.eq("slug", slug))
+    .first();
+
+  if (slugInUse && slugInUse.orgId !== orgId) {
+    throw new Error("Slug is already in use by another organization");
+  }
+
+  const now = Date.now();
+  const emailMode = normalizeEmailMode(args.emailMode);
+  const senderName = args.senderName?.trim() || undefined;
+  const senderEmail = normalizeEmail(args.senderEmail);
+  const senderReplyTo = normalizeEmail(args.senderReplyTo);
+
+  if (emailMode === "org_sender" && !senderEmail) {
+    throw new Error("Sender email is required when using your own sender.");
+  }
+
+  const existing = await ctx.db
+    .query("orgBranding")
+    .withIndex("by_org", (q) => q.eq("orgId", orgId))
+    .first();
+
+  const logoUrl = logoChange === undefined
+    ? existing?.logoUrl
+    : logoChange && "url" in logoChange ? logoChange.url.trim() || undefined : undefined;
+  const logoStorageId = logoChange === undefined
+    ? existing?.logoStorageId
+    : logoChange && "storageId" in logoChange ? logoChange.storageId : undefined;
+  const payload = {
+    orgId,
+    slug,
+    displayName: args.displayName.trim(),
+    shortName: args.shortName?.trim() || undefined,
+    logoMark: args.logoMark?.trim() || undefined,
+    logoUrl: logoStorageId ? undefined : logoUrl,
+    logoStorageId,
+    primaryColor: args.primaryColor?.trim() || DEFAULT_PRIMARY_COLOR,
+    secondaryColor: args.secondaryColor?.trim() || DEFAULT_SECONDARY_COLOR,
+    emailMode,
+    senderName,
+    senderEmail,
+    senderReplyTo,
+    updatedAt: now,
+  };
+
+  if (!existing) {
+    const id = await ctx.db.insert("orgBranding", {
+      ...payload,
+      createdAt: now,
+    });
+
+    return await ctx.db.get(id);
+  }
+
+  await ctx.db.patch(existing._id, payload);
+  if (existing.logoStorageId && existing.logoStorageId !== logoStorageId) {
+    await ctx.storage.delete(existing.logoStorageId);
+  }
+  return await ctx.db.get(existing._id);
+}

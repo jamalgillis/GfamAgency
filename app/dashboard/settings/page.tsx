@@ -1,8 +1,8 @@
 "use client";
 
 import { useState, useCallback, useEffect, useMemo } from "react";
-import { useAction, useMutation } from "convex/react";
-import { useUser, useOrganization, useClerk } from "@clerk/nextjs";
+import { useAction } from "convex/react";
+import { useUser, useOrganization, useClerk, useAuth } from "@clerk/nextjs";
 import {
   Sun,
   Moon,
@@ -34,6 +34,7 @@ import {
 } from "@/components/BrandBadge";
 import { api } from "@/convex/_generated/api";
 import { useAuthQuery } from "@/hooks/useAuthQuery";
+import { convertLogoToWebP } from "@/lib/branding-logo";
 
 type Theme = "light" | "dark" | "system";
 
@@ -135,6 +136,11 @@ function formatRelativeDate(value: Date | null | undefined): string {
 }
 
 export default function SettingsPage() {
+  const { orgId } = useAuth();
+  return <OrganizationSettings key={orgId} />;
+}
+
+function OrganizationSettings() {
   const { theme, setTheme } = useTheme();
   const { user, isLoaded: userLoaded } = useUser();
   const { organization, invitations, isLoaded: orgLoaded } = useOrganization({
@@ -151,11 +157,13 @@ export default function SettingsPage() {
   // Stripe actions
   const checkStripeAccount = useAction(api.stripeSync.checkStripeAccount);
   const pingStripe = useAction(api.stripeSync.pingStripe);
-  const upsertOrgBranding = useMutation(api.orgBranding.upsertCurrent);
+  const saveOrgBranding = useAction(api.brandingLogo.save);
 
   const [brandingForm, setBrandingForm] = useState<BrandingFormState>(
     toBrandingFormState()
   );
+  const [logoChange, setLogoChange] = useState<File | null>();
+  const [logoPreview, setLogoPreview] = useState<string>();
   const [brandingDirty, setBrandingDirty] = useState(false);
   const [brandingSaving, setBrandingSaving] = useState(false);
   const [brandingMessage, setBrandingMessage] = useState<{
@@ -201,8 +209,23 @@ export default function SettingsPage() {
     setBrandingForm(toBrandingFormState(orgBranding));
   }, [orgBranding, brandingDirty]);
 
+  useEffect(() => {
+    if (!logoChange) {
+      setLogoPreview(undefined);
+      return;
+    }
+    const url = URL.createObjectURL(logoChange);
+    setLogoPreview(url);
+    return () => URL.revokeObjectURL(url);
+  }, [logoChange]);
+
+  const displayedLogo = logoChange
+    ? logoPreview
+    : logoChange === undefined ? orgBranding?.uploadedLogoUrl : undefined;
+
   const handleBrandingFieldChange = useCallback(
     (field: keyof BrandingFormState, value: string) => {
+      if (field === "logoUrl") setLogoChange(null);
       setBrandingDirty(true);
       setBrandingMessage(null);
       setBrandingForm((prev) => ({
@@ -214,6 +237,7 @@ export default function SettingsPage() {
   );
 
   const handleResetBranding = useCallback(() => {
+    setLogoChange(undefined);
     setBrandingForm(toBrandingFormState(orgBranding));
     setBrandingDirty(false);
     setBrandingMessage(null);
@@ -231,20 +255,31 @@ export default function SettingsPage() {
         throw new Error("Display name and slug are required.");
       }
 
-      await upsertOrgBranding({
-        slug,
-        displayName,
-        shortName: brandingForm.shortName.trim() || undefined,
-        logoMark: brandingForm.logoMark.trim() || undefined,
-        logoUrl: brandingForm.logoUrl.trim() || undefined,
-        primaryColor: brandingForm.primaryColor.trim() || undefined,
-        secondaryColor: brandingForm.secondaryColor.trim() || undefined,
-        emailMode: brandingForm.emailMode,
-        senderName: brandingForm.senderName.trim() || undefined,
-        senderEmail: brandingForm.senderEmail.trim() || undefined,
-        senderReplyTo: brandingForm.senderReplyTo.trim() || undefined,
+      if (!organization || orgBranding?.orgId !== organization.id) {
+        throw new Error("Wait for the active organization to load and try again.");
+      }
+
+      const logo = logoChange
+        ? await convertLogoToWebP(logoChange)
+        : logoChange === null ? brandingForm.logoUrl.trim() || null : undefined;
+      await saveOrgBranding({
+        expectedOrgId: organization.id,
+        logo,
+        branding: {
+          slug,
+          displayName,
+          shortName: brandingForm.shortName.trim() || undefined,
+          logoMark: brandingForm.logoMark.trim() || undefined,
+          primaryColor: brandingForm.primaryColor.trim() || undefined,
+          secondaryColor: brandingForm.secondaryColor.trim() || undefined,
+          emailMode: brandingForm.emailMode,
+          senderName: brandingForm.senderName.trim() || undefined,
+          senderEmail: brandingForm.senderEmail.trim() || undefined,
+          senderReplyTo: brandingForm.senderReplyTo.trim() || undefined,
+        },
       });
 
+      setLogoChange(undefined);
       setBrandingDirty(false);
       setBrandingMessage({
         type: "success",
@@ -253,12 +288,12 @@ export default function SettingsPage() {
     } catch (error) {
       setBrandingMessage({
         type: "error",
-        text: error instanceof Error ? error.message : "Failed to update branding.",
+        text: extractClerkErrorMessage(error, "Failed to update branding."),
       });
     } finally {
       setBrandingSaving(false);
     }
-  }, [brandingForm, upsertOrgBranding]);
+  }, [brandingForm, logoChange, orgBranding?.orgId, organization, saveOrgBranding]);
 
   const handleCheckStripe = useCallback(async () => {
     setStripeStatus({
@@ -465,9 +500,9 @@ export default function SettingsPage() {
       },
       {
         id: "logo",
-        label: "Logo URL set (recommended)",
+        label: "Logo set (recommended)",
         required: false,
-        ok: brandingForm.logoUrl.trim().length > 0,
+        ok: Boolean(orgBranding?.uploadedLogoUrl || orgBranding?.logoUrl),
       },
     ] as const;
 
@@ -502,7 +537,7 @@ export default function SettingsPage() {
       readyCount,
       requiredCount: requiredChecks.length,
     };
-  }, [activeOrgSlug, brandingForm, brandingSlug]);
+  }, [activeOrgSlug, brandingForm, brandingSlug, orgBranding?.uploadedLogoUrl, orgBranding?.logoUrl]);
 
   return (
     <>
@@ -793,7 +828,7 @@ export default function SettingsPage() {
                 />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <fieldset disabled={brandingSaving} className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="text-meta text-content-secondary">
                   Display Name
                   <input
@@ -847,10 +882,52 @@ export default function SettingsPage() {
                   URL routing is driven by your Clerk organization slug. This branding slug is for tenant identity metadata.
                 </p>
 
+                <div className="space-y-2 sm:col-span-2">
+                  <label className="text-meta text-content-secondary block">
+                    Upload logo
+                    <input
+                      type="file"
+                      className="input-field w-full mt-1"
+                      accept="image/png,image/jpeg,image/webp"
+                      disabled={brandingSaving}
+                      onChange={(event) => {
+                        const file = event.currentTarget.files?.[0];
+                        event.currentTarget.value = "";
+                        if (!file) return;
+                        handleBrandingFieldChange("logoUrl", "");
+                        setLogoChange(file);
+                      }}
+                    />
+                  </label>
+                  <p className="text-meta text-content-muted">
+                    PNG, JPEG, or WebP up to 10 MB. Saved as WebP.
+                  </p>
+                  {logoChange && <p className="text-meta">{logoChange.name}</p>}
+                  {(logoChange || displayedLogo || brandingForm.logoUrl) && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={brandingSaving}
+                      onClick={() => handleBrandingFieldChange("logoUrl", "")}
+                    >
+                      Remove logo
+                    </button>
+                  )}
+                  {displayedLogo && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img
+                      src={displayedLogo}
+                      alt="Logo preview"
+                      className="h-16 max-w-full object-contain"
+                    />
+                  )}
+                </div>
+
                 <label className="text-meta text-content-secondary sm:col-span-2">
-                  Logo URL
+                  Hosted logo URL (optional)
                   <input
                     className="input-field w-full mt-1"
+                    disabled={brandingSaving}
                     value={brandingForm.logoUrl}
                     onChange={(event) =>
                       handleBrandingFieldChange("logoUrl", event.target.value)
@@ -936,7 +1013,7 @@ export default function SettingsPage() {
                 <p className="text-meta text-content-muted sm:col-span-2 -mt-1">
                   Org sender mode uses your saved sender email through this platform&apos;s Resend account. If delivery fails, the app automatically falls back to the platform sender.
                 </p>
-              </div>
+              </fieldset>
 
               <div className="mt-4 rounded-lg border border-border bg-surface px-4 py-3">
                 <div className="flex items-center justify-between gap-3">
