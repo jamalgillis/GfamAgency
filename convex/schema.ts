@@ -239,6 +239,7 @@ export default defineSchema({
     displayName: v.string(), // Full name shown in UI
     shortName: v.optional(v.string()), // Compact sidebar/mobile label
     logoMark: v.optional(v.string()), // Single-character fallback mark
+    logoStorageId: v.optional(v.id("_storage")),
     logoUrl: v.optional(v.string()), // Optional hosted logo URL
     primaryColor: v.optional(v.string()),
     secondaryColor: v.optional(v.string()),
